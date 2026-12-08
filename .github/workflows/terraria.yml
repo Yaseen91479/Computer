@@ -1,0 +1,29 @@
+name: Terraria Server
+on: workflow_dispatch
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Download Terraria server
+        run: |
+          curl -L -o server.zip https://terraria.org/api/download/pc-dedicated-server/terraria-server-1449.zip
+          unzip -q server.zip
+          cd 1449/Linux
+          chmod +x TerrariaServer.bin.x86_64
+
+      - name: Start server
+        run: |
+          cd 1449/Linux
+          (tail -f /dev/null | ./TerrariaServer.bin.x86_64 \
+            -autocreate 1 -world ./Test.wld -worldname Test \
+            -port 7777 -maxplayers 4 > ../../server.log 2>&1 &)
+
+      - name: Open tunnel
+        run: |
+          curl -L https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz | tar xz
+          ./bore local 7777 --to bore.pub 2>&1 | tee tunnel.log &
+          sleep 15
+          cat tunnel.log
+          sleep 7000
