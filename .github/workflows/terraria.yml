@@ -1,3 +1,4 @@
+
 name: Terraria Server
 on: workflow_dispatch
 
@@ -15,12 +16,12 @@ jobs:
       - name: Start server
         run: |
           cd 1462/Linux
-          (tail -f /dev/null | ./TerrariaServer.bin.x86_64 \
-            -autocreate 1 -world ./Test.wld -worldname Test \
-            -port 7777 -maxplayers 4 > ~/server.log 2>&1 &)
-          sleep 30
-          cat ~/server.log
-          ss -ltn | grep 7777
+          nohup bash -c 'tail -f /dev/null | ./TerrariaServer.bin.x86_64 -autocreate 1 -world ./Test.wld -worldname Test -port 7777 -maxplayers 4' > ~/server.log 2>&1 < /dev/null &
+          for i in $(seq 1 60); do
+            grep -q "Server started" ~/server.log && break
+            sleep 5
+          done
+          tail -n 5 ~/server.log
 
       - name: Open tunnel
         run: |
