@@ -1,33 +1,33 @@
-
 name: Terraria Server
-
 on: workflow_dispatch
 
 jobs:
   host:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-
+    timeout-minutes: 90
     steps:
       - name: Download Terraria server
         run: |
           curl -fL -o server.zip https://terraria.org/api/download/pc-dedicated-server/terraria-server-1462.zip
           unzip -q server.zip
-          ls
-          cd 1462/Linux
-          chmod +x TerrariaServer.bin.x86_64
+          chmod +x 1462/Linux/TerrariaServer.bin.x86_64
 
       - name: Start server
         run: |
           cd 1462/Linux
           (tail -f /dev/null | ./TerrariaServer.bin.x86_64 \
             -autocreate 1 -world ./Test.wld -worldname Test \
-            -port 7777 -maxplayers 4 > ../../server.log 2>&1 &)
+            -port 7777 -maxplayers 4 > ~/server.log 2>&1 &)
+          sleep 30
+          cat ~/server.log
+          ss -ltn | grep 7777
 
       - name: Open tunnel
         run: |
-          curl -fL https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz | tar xz
-          ./bore local 7777 --to bore.pub 2>&1 | tee tunnel.log &
+          mkdir -p ~/.ssh
+          ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519 -q
+          ssh -p 443 -o StrictHostKeyChecking=no -o ServerAliveInterval=30 \
+            -R0:localhost:7777 tcp@free.pinggy.io > ~/tunnel.log 2>&1 &
           sleep 15
-          cat tunnel.log
-          sleep 7000
+          cat ~/tunnel.log
+          timeout 3300 tail -f ~/server.log || true
