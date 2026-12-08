@@ -1,0 +1,91 @@
+name: Windows Server 2022 + Tailscale + RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Configure RDP securely
+        shell: powershell
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw 'Missing GitHub Actions secret: RDP_PASSWORD'
+          }
+
+          $securePass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          $user = Get-LocalUser -Name 'RDP' -ErrorAction SilentlyContinue
+
+          if ($null -eq $user) {
+            New-LocalUser -Name 'RDP' -Password $securePass -AccountNeverExpires | Out-Null
+          } else {
+            Set-LocalUser -Name 'RDP' -Password $securePass
+            Enable-LocalUser -Name 'RDP'
+          }
+
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'RDP' -ErrorAction SilentlyContinue
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1
+
+          Get-NetFirewallRule -DisplayName 'RDP-Tailscale-Only' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'RDP-Tailscale-Only' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+
+          Set-Service -Name TermService -StartupType Manual
+          Restart-Service -Name TermService -Force
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:TEMP 'tailscale-setup.msi'
+          Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $installer
+          Start-Process msiexec.exe -ArgumentList @('/i', $installer, '/quiet', '/norestart') -Wait
+          Remove-Item $installer -Force
+
+      - name: Connect Tailscale and show RDP address
+        shell: powershell
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+            throw 'Missing GitHub Actions secret: TAILSCALE_AUTHKEY'
+          }
+
+          $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+          & $ts up "--authkey=$env:TAILSCALE_AUTHKEY" "--hostname=computer-rdp-$env:GITHUB_RUN_ID"
+          if ($LASTEXITCODE -ne 0) { throw 'Tailscale failed to connect' }
+
+          $ip = $null
+          for ($i = 0; $i -lt 24 -and -not $ip; $i++) {
+            Start-Sleep -Seconds 5
+            $ip = (& $ts ip -4 | Select-Object -First 1).Trim()
+          }
+          if (-not $ip) { throw 'Tailscale did not assign an IPv4 address' }
+
+          Write-Host '=== RDP CONNECTION ==='
+          Write-Host "Computer: $ip"
+          Write-Host 'Username: RDP'
+          Write-Host 'Password: the value stored in GitHub secret RDP_PASSWORD'
+          Write-Host 'Port: 3389'
+          Write-Host '======================'
+
+          $test = Test-NetConnection -ComputerName $ip -Port 3389 -WarningAction SilentlyContinue
+          if (-not $test.TcpTestSucceeded) {
+            Write-Warning 'Local TCP test did not pass. Check the runner RDP service and Tailscale status.'
+          }
+
+      - name: Keep the session available until the job timeout
+        shell: powershell
+        run: |
+          while ($true) {
+            Write-Host "RDP session active: $(Get-Date -Format o)"
+            Start-Sleep -Seconds 300
+          }
