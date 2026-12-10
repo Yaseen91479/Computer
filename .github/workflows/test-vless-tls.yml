@@ -77,7 +77,20 @@ jobs:
             ],
             "outbounds": [
               { "protocol": "blackhole", "tag": "deny" },
-              { "protocol": "freedom", "tag": "loopback-only" }
+              {
+                "protocol": "freedom",
+                "tag": "loopback-only",
+                "settings": {
+                  "finalRules": [
+                    {
+                      "action": "allow",
+                      "network": "tcp",
+                      "port": "8767",
+                      "ip": ["127.0.0.1/32"]
+                    }
+                  ]
+                }
+              }
             ],
             "routing": {
               "domainStrategy": "AsIs",
@@ -237,5 +250,5 @@ jobs:
           fi
 
           echo "PASS: VLESS authentication, TLS certificate verification, and loopback echo."
-          echo "Outbound routing is restricted to 127.0.0.1/32; other destinations use blackhole."
+          echo "Outbound routing is restricted to 127.0.0.1/32 TCP port 8767; other destinations use blackhole."
           echo "No public listener, tunnel, VPN, or general internet forwarding is configured."
