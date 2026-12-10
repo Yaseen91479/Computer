@@ -134,10 +134,34 @@ jobs:
           "$XRAY" run -test -config "$RUNNER_TEMP/server.json"
           "$XRAY" run -test -config "$RUNNER_TEMP/client.json"
 
-      - name: Start a loopback-only HTTP echo endpoint
+      - name: Run VLESS + TLS loopback test with diagnostics
         shell: bash
         run: |
           set -euo pipefail
+
+          cleanup() {
+            for pidfile in \
+              "$RUNNER_TEMP/vless-client.pid" \
+              "$RUNNER_TEMP/vless-server.pid" \
+              "$RUNNER_TEMP/http-echo.pid"; do
+              if [[ -f "$pidfile" ]]; then
+                kill "$(cat "$pidfile")" 2>/dev/null || true
+              fi
+            done
+          }
+          dump_logs() {
+            echo "::group::VLESS server log"
+            cat "$RUNNER_TEMP/vless-server.log" 2>/dev/null || true
+            echo "::endgroup::"
+            echo "::group::VLESS client log"
+            cat "$RUNNER_TEMP/vless-client.log" 2>/dev/null || true
+            echo "::endgroup::"
+            echo "::group::HTTP echo log"
+            cat "$RUNNER_TEMP/http-echo.log" 2>/dev/null || true
+            echo "::endgroup::"
+          }
+          trap cleanup EXIT
+
           cat > "$RUNNER_TEMP/http_echo.py" <<'PY'
           from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -164,40 +188,37 @@ jobs:
             </dev/null >"$RUNNER_TEMP/vless-server.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/vless-server.pid"
 
-          sleep 2
-          kill -0 "$(cat "$RUNNER_TEMP/http-echo.pid")"
-          kill -0 "$(cat "$RUNNER_TEMP/vless-server.pid")"
-
-      - name: Start the VLESS + TLS client and verify the echo
-        shell: bash
-        run: |
-          set -euo pipefail
-          cleanup() {
-            for pidfile in \
-              "$RUNNER_TEMP/vless-client.pid" \
-              "$RUNNER_TEMP/vless-server.pid" \
-              "$RUNNER_TEMP/http-echo.pid"; do
-              if [[ -f "$pidfile" ]]; then
-                kill "$(cat "$pidfile")" 2>/dev/null || true
-              fi
-            done
-          }
-          trap cleanup EXIT
-
           nohup "$RUNNER_TEMP/xray/xray" run -config "$RUNNER_TEMP/client.json" \
             </dev/null >"$RUNNER_TEMP/vless-client.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/vless-client.pid"
 
-          sleep 2
-          kill -0 "$(cat "$RUNNER_TEMP/vless-client.pid")"
+          for attempt in {1..20}; do
+            kill -0 "$(cat "$RUNNER_TEMP/http-echo.pid")"
+            kill -0 "$(cat "$RUNNER_TEMP/vless-server.pid")"
+            kill -0 "$(cat "$RUNNER_TEMP/vless-client.pid")"
+            if (echo > /dev/tcp/127.0.0.1/10808) 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
 
           payload="VLESS_TLS_LOOPBACK_OK"
-          response="$(curl --fail --silent --show-error \
+          if ! response="$(curl --fail --silent --show-error --max-time 15 \
             --socks5-hostname 127.0.0.1:10808 \
             --request POST \
             --data-binary "$payload" \
-            http://127.0.0.1:8767/)"
-          test "$response" = "$payload"
+            http://127.0.0.1:8767/)"; then
+            echo "FAIL: The loopback request did not complete."
+            dump_logs
+            exit 1
+          fi
+
+          if [[ "$response" != "$payload" ]]; then
+            echo "FAIL: The echo response did not match the request."
+            dump_logs
+            exit 1
+          fi
+
           echo "PASS: VLESS authentication, TLS certificate verification, and loopback echo."
           echo "Outbound routing is restricted to 127.0.0.1/32; other destinations use blackhole."
-          echo "No public listener, Pinggy tunnel, VPN, or general internet forwarding is configured."
+          echo "No public listener, tunnel, VPN, or general internet forwarding is configured."
