@@ -1,0 +1,95 @@
+name: Pinggy TCP Connectivity Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pinggy-tcp-check
+  cancel-in-progress: true
+
+jobs:
+  tcp-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Start a limited TCP echo endpoint
+        shell: bash
+        run: |
+          cat > /tmp/echo_server.py <<'PY'
+          import socketserver
+
+          class Handler(socketserver.BaseRequestHandler):
+              def handle(self):
+                  self.request.settimeout(5)
+                  data = self.request.recv(4096)
+                  if data:
+                      self.request.sendall(b"PINGGY_ECHO_OK:" + data[:4096])
+
+          class Server(socketserver.ThreadingTCPServer):
+              allow_reuse_address = True
+              daemon_threads = True
+
+          with Server(("127.0.0.1", 9000), Handler) as server:
+              server.serve_forever()
+          PY
+
+          python3 /tmp/echo_server.py >/tmp/echo-server.log 2>&1 &
+          echo $! >/tmp/echo-server.pid
+
+          for i in $(seq 1 20); do
+            if python3 -c 'import socket; s=socket.create_connection(("127.0.0.1",9000),2); s.close()' 2>/dev/null; then
+              echo "Local TCP echo endpoint is ready on 127.0.0.1:9000"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Echo endpoint failed to start"
+          exit 1
+
+      - name: Open a temporary Pinggy TCP tunnel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            [ -f /tmp/pinggy.pid ] && kill "$(cat /tmp/pinggy.pid)" 2>/dev/null || true
+            [ -f /tmp/echo-server.pid ] && kill "$(cat /tmp/echo-server.pid)" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          timeout 540s ssh -p 443 \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o ServerAliveInterval=30 \
+            -o ExitOnForwardFailure=yes \
+            -T -R0:localhost:9000 tcp@free.pinggy.io \
+            >/tmp/pinggy.log 2>&1 &
+          echo $! >/tmp/pinggy.pid
+
+          echo "Waiting for Pinggy to assign a TCP address..."
+          for i in $(seq 1 60); do
+            if grep -Eo 'tcp://[^[:space:]]+' /tmp/pinggy.log | head -n 1; then
+              break
+            fi
+            if ! kill -0 "$(cat /tmp/pinggy.pid)" 2>/dev/null; then
+              echo "Pinggy tunnel process exited:"
+              cat /tmp/pinggy.log
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if ! grep -q 'tcp://' /tmp/pinggy.log; then
+            echo "No TCP address was assigned. Pinggy output:"
+            cat /tmp/pinggy.log
+            exit 1
+          fi
+
+          echo ""
+          echo "Temporary TCP echo tunnel is active for this job (maximum 10 minutes)."
+          echo "This endpoint only echoes test data; it is not a shell, proxy, VPN, or internet gateway."
+          cat /tmp/pinggy.log
+
+          wait "$(cat /tmp/pinggy.pid)"
