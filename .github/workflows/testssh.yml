@@ -49,3 +49,81 @@ jobs:
             -o ExitOnForwardFailure=yes \
             -R0:localhost:8765 \
             tcp@free.pinggy.io
+
+  pinggy-tls-check:
+    name: TEST TLS through Pinggy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Create a temporary TLS echo server
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y openssh-client openssl
+
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$RUNNER_TEMP/tls.key" \
+            -out "$RUNNER_TEMP/tls.crt" \
+            -days 1 \
+            -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost"
+
+          cat > "$RUNNER_TEMP/tls_echo.py" <<'PY'
+          import socket
+          import ssl
+
+          context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          context.load_cert_chain(
+              certfile="/home/runner/work/_temp/tls.crt",
+              keyfile="/home/runner/work/_temp/tls.key",
+          )
+
+          with socket.socket() as listener:
+              listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              listener.bind(("127.0.0.1", 8766))
+              listener.listen(5)
+              while True:
+                  raw, _ = listener.accept()
+                  with context.wrap_socket(raw, server_side=True) as conn:
+                      while True:
+                          data = conn.recv(4096)
+                          if not data:
+                              break
+                          conn.sendall(data)
+          PY
+
+          # Use the actual runner temp directory in the generated server script.
+          sed -i "s|/home/runner/work/_temp|$RUNNER_TEMP|g" "$RUNNER_TEMP/tls_echo.py"
+          nohup python3 "$RUNNER_TEMP/tls_echo.py" \
+            </dev/null >"$RUNNER_TEMP/tls-server.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/tls-server.pid"
+
+          sleep 1
+          kill -0 "$(cat "$RUNNER_TEMP/tls-server.pid")"
+          echo "TLS echo server is listening on 127.0.0.1:8766."
+          echo "=== TEMPORARY PUBLIC CERTIFICATE (save as pinggy-tls.crt) ==="
+          cat "$RUNNER_TEMP/tls.crt"
+          echo "=== END CERTIFICATE ==="
+
+      - name: Open the temporary Pinggy TLS tunnel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            if [[ -f "$RUNNER_TEMP/tls-server.pid" ]]; then
+              kill "$(cat "$RUNNER_TEMP/tls-server.pid")" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+
+          echo "TEST only: raw TCP forwarding to a local TLS echo server on 127.0.0.1:8766."
+          echo "TLS terminates on the GitHub runner, not at Pinggy."
+          echo "No SSH shell, VPN, proxy, or general internet forwarding is provided."
+          ssh -T -p 443 \
+            -o StrictHostKeyChecking=accept-new \
+            -o ServerAliveInterval=30 \
+            -o ExitOnForwardFailure=yes \
+            -R0:localhost:8766 \
+            tcp@free.pinggy.io
