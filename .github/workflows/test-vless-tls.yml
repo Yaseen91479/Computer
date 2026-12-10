@@ -51,7 +51,7 @@ jobs:
 
           cat > "$RUNNER_TEMP/server.json" <<JSON
           {
-            "log": { "loglevel": "warning" },
+            "log": { "loglevel": "info" },
             "inbounds": [
               {
                 "listen": "127.0.0.1",
@@ -203,8 +203,24 @@ jobs:
           done
 
           payload="VLESS_TLS_LOOPBACK_OK"
-          if ! response="$(curl --fail --silent --show-error --max-time 15 \
-            --socks5-hostname 127.0.0.1:10808 \
+
+          echo "DIAGNOSTIC: Testing the HTTP echo service directly (without SOCKS/VLESS)."
+          if ! direct_response="$(curl --noproxy '*' --fail --silent --show-error --max-time 5 \
+            --request POST --data-binary "$payload" http://127.0.0.1:8767/)"; then
+            echo "FAIL: Direct loopback HTTP test failed; VLESS is not involved."
+            dump_logs
+            exit 1
+          fi
+          if [[ "$direct_response" != "$payload" ]]; then
+            echo "FAIL: Direct HTTP echo returned an unexpected response."
+            dump_logs
+            exit 1
+          fi
+          echo "PASS: Direct loopback HTTP echo."
+
+          echo "DIAGNOSTIC: Testing the same HTTP echo through the local VLESS client."
+          if ! response="$(curl --noproxy '' --fail --silent --show-error --max-time 15 \
+            --socks5 127.0.0.1:10808 \
             --request POST \
             --data-binary "$payload" \
             http://127.0.0.1:8767/)"; then
