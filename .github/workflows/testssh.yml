@@ -19,8 +19,16 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y socat openssh-client
-          socat TCP4-LISTEN:8765,bind=127.0.0.1,reuseaddr,fork EXEC:/bin/cat &
+
+          # Detach all standard streams so the background listener cannot
+          # keep the GitHub Actions step's log pipes open.
+          nohup socat TCP4-LISTEN:8765,bind=127.0.0.1,reuseaddr,fork EXEC:/bin/cat \
+            </dev/null >/dev/null 2>&1 &
           echo "$!" > "$RUNNER_TEMP/echo-server.pid"
+
+          sleep 1
+          kill -0 "$(cat "$RUNNER_TEMP/echo-server.pid")"
+          echo "TCP echo endpoint is running on 127.0.0.1:8765."
 
       - name: Open the temporary Pinggy TCP tunnel
         shell: bash
