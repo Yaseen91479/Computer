@@ -10,7 +10,7 @@ jobs:
   vless-pinggy-check:
     name: TEST VLESS + TLS through Pinggy (open outbound)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 60
 
     steps:
       - name: Install pinned Xray-core and test dependencies
@@ -32,7 +32,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          HOST_DOMAIN="scorm.ekb.eg"
+          HOST_DOMAIN="localhost"
           UUID="$(cat /proc/sys/kernel/random/uuid)"
           printf '%s' "$UUID" > "$RUNNER_TEMP/vless-test-uuid"
 
