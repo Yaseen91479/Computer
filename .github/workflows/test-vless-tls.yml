@@ -1,0 +1,203 @@
+name: TEST - VLESS + TLS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vless-tls-loopback-check:
+    name: TEST VLESS + TLS (loopback only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Install pinned Xray-core release
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y curl unzip openssl ca-certificates
+          XRAY_VERSION="v26.11.9"
+          mkdir -p "$RUNNER_TEMP/xray"
+          curl --fail --silent --show-error --location \
+            "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip" \
+            -o "$RUNNER_TEMP/xray.zip"
+          unzip -q "$RUNNER_TEMP/xray.zip" -d "$RUNNER_TEMP/xray"
+          test -x "$RUNNER_TEMP/xray/xray"
+          "$RUNNER_TEMP/xray/xray" version
+
+      - name: Create a local-only TLS VLESS test environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          XRAY="$RUNNER_TEMP/xray/xray"
+          UUID="$(cat /proc/sys/kernel/random/uuid)"
+          echo "A temporary test UUID was generated."
+
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$RUNNER_TEMP/vless-tls.key" \
+            -out "$RUNNER_TEMP/vless-tls.crt" \
+            -days 1 \
+            -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign,digitalSignature,keyEncipherment"
+
+          sudo install -m 0644 "$RUNNER_TEMP/vless-tls.crt" \
+            /usr/local/share/ca-certificates/vless-loopback-test.crt
+          sudo update-ca-certificates
+
+          cat > "$RUNNER_TEMP/server.json" <<JSON
+          {
+            "log": { "loglevel": "warning" },
+            "inbounds": [
+              {
+                "listen": "127.0.0.1",
+                "port": 10000,
+                "protocol": "vless",
+                "settings": {
+                  "clients": [{ "id": "$UUID" }],
+                  "decryption": "none"
+                },
+                "streamSettings": {
+                  "network": "tcp",
+                  "security": "tls",
+                  "tlsSettings": {
+                    "certificates": [
+                      {
+                        "certificateFile": "$RUNNER_TEMP/vless-tls.crt",
+                        "keyFile": "$RUNNER_TEMP/vless-tls.key"
+                      }
+                    ]
+                  }
+                }
+              }
+            ],
+            "outbounds": [
+              { "protocol": "blackhole", "tag": "deny" },
+              { "protocol": "freedom", "tag": "loopback-only" }
+            ],
+            "routing": {
+              "domainStrategy": "AsIs",
+              "rules": [
+                {
+                  "type": "field",
+                  "ip": ["127.0.0.1/32"],
+                  "outboundTag": "loopback-only"
+                }
+              ]
+            }
+          }
+          JSON
+
+          cat > "$RUNNER_TEMP/client.json" <<JSON
+          {
+            "log": { "loglevel": "warning" },
+            "inbounds": [
+              {
+                "listen": "127.0.0.1",
+                "port": 10808,
+                "protocol": "socks",
+                "settings": { "auth": "noauth", "udp": false }
+              }
+            ],
+            "outbounds": [
+              {
+                "protocol": "vless",
+                "settings": {
+                  "vnext": [
+                    {
+                      "address": "127.0.0.1",
+                      "port": 10000,
+                      "users": [
+                        { "id": "$UUID", "encryption": "none" }
+                      ]
+                    }
+                  ]
+                },
+                "streamSettings": {
+                  "network": "tcp",
+                  "security": "tls",
+                  "tlsSettings": {
+                    "serverName": "localhost",
+                    "allowInsecure": false
+                  }
+                },
+                "tag": "vless-tls"
+              }
+            ]
+          }
+          JSON
+
+          "$XRAY" run -test -config "$RUNNER_TEMP/server.json"
+          "$XRAY" run -test -config "$RUNNER_TEMP/client.json"
+
+      - name: Start a loopback-only HTTP echo endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/http_echo.py" <<'PY'
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          class EchoHandler(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  length = int(self.headers.get("Content-Length", "0"))
+                  payload = self.rfile.read(length)
+                  self.send_response(200)
+                  self.send_header("Content-Length", str(len(payload)))
+                  self.end_headers()
+                  self.wfile.write(payload)
+
+              def log_message(self, *_args):
+                  pass
+
+          HTTPServer(("127.0.0.1", 8767), EchoHandler).serve_forever()
+          PY
+
+          nohup python3 "$RUNNER_TEMP/http_echo.py" \
+            </dev/null >"$RUNNER_TEMP/http-echo.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/http-echo.pid"
+
+          nohup "$RUNNER_TEMP/xray/xray" run -config "$RUNNER_TEMP/server.json" \
+            </dev/null >"$RUNNER_TEMP/vless-server.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/vless-server.pid"
+
+          sleep 2
+          kill -0 "$(cat "$RUNNER_TEMP/http-echo.pid")"
+          kill -0 "$(cat "$RUNNER_TEMP/vless-server.pid")"
+
+      - name: Start the VLESS + TLS client and verify the echo
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            for pidfile in \
+              "$RUNNER_TEMP/vless-client.pid" \
+              "$RUNNER_TEMP/vless-server.pid" \
+              "$RUNNER_TEMP/http-echo.pid"; do
+              if [[ -f "$pidfile" ]]; then
+                kill "$(cat "$pidfile")" 2>/dev/null || true
+              fi
+            done
+          }
+          trap cleanup EXIT
+
+          nohup "$RUNNER_TEMP/xray/xray" run -config "$RUNNER_TEMP/client.json" \
+            </dev/null >"$RUNNER_TEMP/vless-client.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/vless-client.pid"
+
+          sleep 2
+          kill -0 "$(cat "$RUNNER_TEMP/vless-client.pid")"
+
+          payload="VLESS_TLS_LOOPBACK_OK"
+          response="$(curl --fail --silent --show-error \
+            --socks5-hostname 127.0.0.1:10808 \
+            --request POST \
+            --data-binary "$payload" \
+            http://127.0.0.1:8767/)"
+          test "$response" = "$payload"
+          echo "PASS: VLESS authentication, TLS certificate verification, and loopback echo."
+          echo "Outbound routing is restricted to 127.0.0.1/32; other destinations use blackhole."
+          echo "No public listener, Pinggy tunnel, VPN, or general internet forwarding is configured."
