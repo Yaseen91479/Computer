@@ -1,0 +1,107 @@
+name: Pinggy TCP Data Transfer Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  tcp-data-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Start temporary TCP echo service
+        shell: bash
+        run: |
+          cat > /tmp/tcp_echo.py <<'PY'
+          import socket
+
+          HOST = "127.0.0.1"
+          PORT = 8765
+          MAX_CONNECTIONS = 5
+          MAX_BYTES = 4096
+
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+              server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              server.bind((HOST, PORT))
+              server.listen(MAX_CONNECTIONS)
+              print(f"TCP echo service listening on {HOST}:{PORT}", flush=True)
+
+              handled = 0
+              while handled < MAX_CONNECTIONS:
+                  conn, address = server.accept()
+                  handled += 1
+                  with conn:
+                      conn.settimeout(20)
+                      total = 0
+                      print(f"Client connected: {address}", flush=True)
+                      while total < MAX_BYTES:
+                          try:
+                              data = conn.recv(min(1024, MAX_BYTES - total))
+                          except socket.timeout:
+                              break
+                          if not data:
+                              break
+                          conn.sendall(data)
+                          total += len(data)
+                      print(f"Connection finished; echoed {total} bytes", flush=True)
+
+              print("Connection limit reached; echo service stopped.", flush=True)
+          PY
+
+          nohup python3 -u /tmp/tcp_echo.py >/tmp/tcp-echo.log 2>&1 &
+          echo $! >/tmp/tcp-echo.pid
+
+          for i in $(seq 1 10); do
+            if grep -q "listening" /tmp/tcp-echo.log; then
+              cat /tmp/tcp-echo.log
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/tcp-echo.log
+          exit 1
+
+      - name: Open Pinggy TCP tunnel
+        shell: bash
+        run: |
+          ssh -p 443 \
+            -o StrictHostKeyChecking=accept-new \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=3 \
+            -o ExitOnForwardFailure=yes \
+            -R0:localhost:8765 \
+            tcp@free.pinggy.io >/tmp/pinggy.log 2>&1 &
+          echo $! >/tmp/pinggy-ssh.pid
+
+          for i in $(seq 1 45); do
+            if grep -Eqi 'tcp://|pinggy\\.(link|online)' /tmp/pinggy.log; then
+              break
+            fi
+            if ! kill -0 "$(cat /tmp/pinggy-ssh.pid)" 2>/dev/null; then
+              echo "Pinggy SSH process exited:"
+              cat /tmp/pinggy.log
+              exit 1
+            fi
+            sleep 1
+          done
+
+          echo "=== Pinggy connection output ==="
+          cat /tmp/pinggy.log
+
+          if ! grep -Eqi 'tcp://|pinggy\\.(link|online)' /tmp/pinggy.log; then
+            echo "Could not detect the public TCP endpoint. Review the output above."
+            exit 1
+          fi
+
+      - name: Keep test endpoint available
+        shell: bash
+        run: |
+          echo "The temporary TCP echo service is available through the Pinggy endpoint above."
+          echo "Connect with a TCP client, send a short test message, and confirm the same bytes return."
+          echo "Limit: 5 connections and 4096 echoed bytes per connection. Do not send private data."
+          while kill -0 "$(cat /tmp/pinggy-ssh.pid)" 2>/dev/null; do
+            sleep 15
+          done
+          echo "Pinggy tunnel process stopped."
+          cat /tmp/pinggy.log
+          exit 1
