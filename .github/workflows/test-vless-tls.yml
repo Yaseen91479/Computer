@@ -139,14 +139,21 @@ jobs:
             </dev/null >"$RUNNER_TEMP/vless-server.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/vless-server.pid"
 
+          ready=0
           for attempt in {1..20}; do
             kill -0 "$(cat "$RUNNER_TEMP/http-echo.pid")"
             kill -0 "$(cat "$RUNNER_TEMP/vless-server.pid")"
             if (echo > /dev/tcp/127.0.0.1/10000) 2>/dev/null; then
+              ready=1
               break
             fi
             sleep 1
           done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "FAIL: VLESS listener did not become ready."
+            cat "$RUNNER_TEMP/vless-server.log" 2>/dev/null || true
+            exit 1
+          fi
 
           curl --noproxy '*' --fail --silent --show-error --max-time 5 \
             --request POST --data-binary "PINGGY_ECHO_READY" \
