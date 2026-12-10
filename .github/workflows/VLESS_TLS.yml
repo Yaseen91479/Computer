@@ -1,4 +1,4 @@
-Name: TEST - VLESS + TLS through Pinggy (open)
+name: TEST - VLESS + TLS through Pinggy (open)
 
 on:
   workflow_dispatch:
