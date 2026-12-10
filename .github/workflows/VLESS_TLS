@@ -1,0 +1,180 @@
+Name: TEST - VLESS + TLS through Pinggy (open)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vless-pinggy-check:
+    name: TEST VLESS + TLS through Pinggy (open outbound)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Install pinned Xray-core and test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y curl unzip openssl openssh-client
+          XRAY_VERSION="v26.11.9"
+          mkdir -p "$RUNNER_TEMP/xray"
+          curl --fail --silent --show-error --location \
+            "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip" \
+            -o "$RUNNER_TEMP/xray.zip"
+          unzip -q "$RUNNER_TEMP/xray.zip" -d "$RUNNER_TEMP/xray"
+          test -x "$RUNNER_TEMP/xray/xray"
+          "$RUNNER_TEMP/xray/xray" version
+
+      - name: Prepare an open VLESS + TLS endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOST_DOMAIN="scorm.ekb.eg"
+          UUID="$(cat /proc/sys/kernel/random/uuid)"
+          printf '%s' "$UUID" > "$RUNNER_TEMP/vless-test-uuid"
+
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$RUNNER_TEMP/vless-tls.key" \
+            -out "$RUNNER_TEMP/vless-tls.crt" \
+            -days 1 \
+            -subj "/CN=${HOST_DOMAIN}" \
+            -addext "subjectAltName=DNS:${HOST_DOMAIN},DNS:localhost" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign,digitalSignature,keyEncipherment"
+
+          cat > "$RUNNER_TEMP/server.json" <<JSON
+          {
+            "log": { "loglevel": "info" },
+            "inbounds": [
+              {
+                "listen": "127.0.0.1",
+                "port": 10000,
+                "protocol": "vless",
+                "settings": {
+                  "clients": [{ "id": "$UUID" }],
+                  "decryption": "none"
+                },
+                "streamSettings": {
+                  "network": "tcp",
+                  "security": "tls",
+                  "tlsSettings": {
+                    "serverName": "$HOST_DOMAIN",
+                    "certificates": [
+                      {
+                        "certificateFile": "$RUNNER_TEMP/vless-tls.crt",
+                        "keyFile": "$RUNNER_TEMP/vless-tls.key"
+                      }
+                    ]
+                  }
+                }
+              }
+            ],
+            "outbounds": [
+              {
+                "protocol": "freedom",
+                "tag": "direct"
+              }
+            ],
+            "routing": {
+              "domainStrategy": "AsIs",
+              "rules": [
+                {
+                  "type": "field",
+                  "outboundTag": "direct",
+                  "network": "tcp,udp"
+                }
+              ]
+            }
+          }
+          JSON
+
+          "$RUNNER_TEMP/xray/xray" run -test -config "$RUNNER_TEMP/server.json"
+          echo "VLESS + TLS server configuration passed validation."
+          echo "Target host / SNI:"
+          echo "$HOST_DOMAIN"
+          echo "VLESS test UUID:"
+          cat "$RUNNER_TEMP/vless-test-uuid"
+          echo "=== TEST TLS CERTIFICATE (install as a CA certificate on the test client) ==="
+          cat "$RUNNER_TEMP/vless-tls.crt"
+          echo "=== END TEST TLS CERTIFICATE ==="
+
+      - name: Start the echo service and VLESS server
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/http_echo.py" <<'PY'
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          class EchoHandler(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  length = int(self.headers.get("Content-Length", "0"))
+                  payload = self.rfile.read(length)
+                  self.send_response(200)
+                  self.send_header("Content-Length", str(len(payload)))
+                  self.end_headers()
+                  self.wfile.write(payload)
+
+              def log_message(self, *_args):
+                  pass
+
+          HTTPServer(("127.0.0.1", 8767), EchoHandler).serve_forever()
+          PY
+
+          nohup python3 "$RUNNER_TEMP/http_echo.py" \
+            </dev/null >"$RUNNER_TEMP/http-echo.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/http-echo.pid"
+
+          nohup "$RUNNER_TEMP/xray/xray" run -config "$RUNNER_TEMP/server.json" \
+            </dev/null >"$RUNNER_TEMP/vless-server.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/vless-server.pid"
+
+          ready=0
+          for attempt in {1..20}; do
+            kill -0 "$(cat "$RUNNER_TEMP/http-echo.pid")"
+            kill -0 "$(cat "$RUNNER_TEMP/vless-server.pid")"
+            if (echo > /dev/tcp/127.0.0.1/10000) 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "FAIL: VLESS listener did not become ready."
+            cat "$RUNNER_TEMP/vless-server.log" 2>/dev/null || true
+            exit 1
+          fi
+
+          curl --noproxy '*' --fail --silent --show-error --max-time 5 \
+            --request POST --data-binary "PINGGY_ECHO_READY" \
+            http://127.0.0.1:8767/ | grep -Fx "PINGGY_ECHO_READY"
+          echo "Open VLESS endpoint and loopback echo service are ready."
+
+      - name: Publish the temporary VLESS TCP endpoint through Pinggy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            for pidfile in \
+              "$RUNNER_TEMP/vless-server.pid" \
+              "$RUNNER_TEMP/http-echo.pid"; do
+              if [[ -f "$pidfile" ]]; then
+                kill "$(cat "$pidfile")" 2>/dev/null || true
+              fi
+            done
+          }
+          trap cleanup EXIT
+
+          echo "Opening a temporary Pinggy TCP tunnel to the VLESS + TLS listener."
+          echo "Use the TCP hostname and port printed by Pinggy in the workflow log."
+          echo "TLS is passed through to Xray; the expected TLS server name is scorm.ekb.eg."
+          echo "Outbound and routing are configured with an open freedom policy (tcp,udp)."
+          ssh -T -p 443 \
+            -o StrictHostKeyChecking=accept-new \
+            -o ServerAliveInterval=30 \
+            -o ExitOnForwardFailure=yes \
+            -R0:localhost:10000 \
+            tcp@free.pinggy.io
