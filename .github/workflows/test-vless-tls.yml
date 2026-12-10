@@ -232,23 +232,39 @@ jobs:
           fi
           echo "PASS: Direct loopback HTTP echo."
 
-          echo "DIAGNOSTIC: Testing the same HTTP echo through the local VLESS client."
-          if ! response="$(curl --noproxy '' --fail --silent --show-error --max-time 15 \
+          echo "DIAGNOSTIC: Generating a 5 MiB binary payload for an end-to-end VLESS transfer."
+          dd if=/dev/urandom of="$RUNNER_TEMP/vless-payload.bin" bs=1M count=5 status=none
+          expected_sha256="$(sha256sum "$RUNNER_TEMP/vless-payload.bin" | awk '{print $1}')"
+          expected_bytes="$(wc -c < "$RUNNER_TEMP/vless-payload.bin" | tr -d ' ')"
+          echo "Payload size: $expected_bytes bytes"
+          echo "Payload SHA-256: $expected_sha256"
+
+          echo "DIAGNOSTIC: Sending the binary payload through SOCKS -> VLESS + TLS -> loopback echo."
+          if ! transfer_stats="$(curl --noproxy '' --fail --silent --show-error --max-time 60 \
             --socks5 127.0.0.1:10808 \
             --request POST \
-            --data-binary "$payload" \
+            --data-binary @"$RUNNER_TEMP/vless-payload.bin" \
+            --output "$RUNNER_TEMP/vless-response.bin" \
+            --write-out 'time_total=%{time_total}s upload_speed=%{speed_upload}B/s download_speed=%{speed_download}B/s' \
             http://127.0.0.1:8767/)"; then
-            echo "FAIL: The loopback request did not complete."
+            echo "FAIL: Binary transfer through VLESS did not complete."
             dump_logs
             exit 1
           fi
 
-          if [[ "$response" != "$payload" ]]; then
-            echo "FAIL: The echo response did not match the request."
+          actual_sha256="$(sha256sum "$RUNNER_TEMP/vless-response.bin" | awk '{print $1}')"
+          actual_bytes="$(wc -c < "$RUNNER_TEMP/vless-response.bin" | tr -d ' ')"
+          echo "Transfer metrics: $transfer_stats"
+          echo "Returned size: $actual_bytes bytes"
+          echo "Returned SHA-256: $actual_sha256"
+
+          if [[ "$actual_bytes" != "$expected_bytes" ]] || [[ "$actual_sha256" != "$expected_sha256" ]] || ! cmp -s "$RUNNER_TEMP/vless-payload.bin" "$RUNNER_TEMP/vless-response.bin"; then
+            echo "FAIL: Data integrity check failed; sent and returned payloads differ."
             dump_logs
             exit 1
           fi
 
-          echo "PASS: VLESS authentication, TLS certificate verification, and loopback echo."
+          echo "PASS: 5 MiB binary data transferred through VLESS + TLS with byte-for-byte integrity."
+          echo "VLESS authentication and TLS certificate verification passed."
           echo "Outbound routing is restricted to 127.0.0.1/32 TCP port 8767; other destinations use blackhole."
           echo "No public listener, tunnel, VPN, or general internet forwarding is configured."
