@@ -71,13 +71,14 @@ jobs:
             -addext "subjectAltName=DNS:localhost"
 
           cat > "$RUNNER_TEMP/tls_echo.py" <<'PY'
+          import os
           import socket
           import ssl
 
           context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
           context.load_cert_chain(
-              certfile="/home/runner/work/_temp/tls.crt",
-              keyfile="/home/runner/work/_temp/tls.key",
+              certfile=os.environ["TLS_CERT"],
+              keyfile=os.environ["TLS_KEY"],
           )
 
           with socket.socket() as listener:
@@ -94,9 +95,8 @@ jobs:
                           conn.sendall(data)
           PY
 
-          # Use the actual runner temp directory in the generated server script.
-          sed -i "s|/home/runner/work/_temp|$RUNNER_TEMP|g" "$RUNNER_TEMP/tls_echo.py"
-          nohup python3 "$RUNNER_TEMP/tls_echo.py" \
+          TLS_CERT="$RUNNER_TEMP/tls.crt" TLS_KEY="$RUNNER_TEMP/tls.key" \
+            nohup python3 "$RUNNER_TEMP/tls_echo.py" \
             </dev/null >"$RUNNER_TEMP/tls-server.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/tls-server.pid"
 
