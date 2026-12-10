@@ -1,4 +1,4 @@
-name: TEST - VLESS + TLS through Pinggy (restricted)
+Name: TEST - VLESS + TLS through Pinggy (open)
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   vless-pinggy-check:
-    name: TEST VLESS + TLS through Pinggy (echo-only)
+    name: TEST VLESS + TLS through Pinggy (open outbound)
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -28,7 +28,7 @@ jobs:
           test -x "$RUNNER_TEMP/xray/xray"
           "$RUNNER_TEMP/xray/xray" version
 
-      - name: Prepare a restricted VLESS + TLS endpoint
+      - name: Prepare an open VLESS + TLS endpoint
         shell: bash
         run: |
           set -euo pipefail
@@ -71,20 +71,9 @@ jobs:
               }
             ],
             "outbounds": [
-              { "protocol": "blackhole", "tag": "deny" },
               {
                 "protocol": "freedom",
-                "tag": "loopback-echo-only",
-                "settings": {
-                  "finalRules": [
-                    {
-                      "action": "allow",
-                      "network": "tcp",
-                      "port": "8767",
-                      "ip": ["127.0.0.1/32"]
-                    }
-                  ]
-                }
+                "tag": "direct"
               }
             ],
             "routing": {
@@ -92,8 +81,8 @@ jobs:
               "rules": [
                 {
                   "type": "field",
-                  "ip": ["127.0.0.1/32"],
-                  "outboundTag": "loopback-echo-only"
+                  "outboundTag": "direct",
+                  "network": "tcp,udp"
                 }
               ]
             }
@@ -108,7 +97,7 @@ jobs:
           cat "$RUNNER_TEMP/vless-tls.crt"
           echo "=== END TEST TLS CERTIFICATE ==="
 
-      - name: Start the echo-only service and VLESS server
+      - name: Start the echo service and VLESS server
         shell: bash
         run: |
           set -euo pipefail
@@ -158,7 +147,7 @@ jobs:
           curl --noproxy '*' --fail --silent --show-error --max-time 5 \
             --request POST --data-binary "PINGGY_ECHO_READY" \
             http://127.0.0.1:8767/ | grep -Fx "PINGGY_ECHO_READY"
-          echo "Restricted VLESS endpoint and loopback echo service are ready."
+          echo "Open VLESS endpoint and loopback echo service are ready."
 
       - name: Publish the temporary VLESS TCP endpoint through Pinggy
         shell: bash
@@ -178,9 +167,7 @@ jobs:
           echo "Opening a temporary Pinggy TCP tunnel to the VLESS + TLS listener."
           echo "Use the TCP hostname and port printed by Pinggy in the workflow log."
           echo "TLS is passed through to Xray; the expected TLS server name is localhost."
-          echo "This test endpoint can reach only 127.0.0.1:8767/TCP (HTTP echo)."
-          echo "All other outbound destinations are routed to blackhole."
-          echo "No general internet forwarding or unrestricted VPN access is configured."
+          echo "Outbound and routing are configured with an open freedom policy (tcp,udp)."
           ssh -T -p 443 \
             -o StrictHostKeyChecking=accept-new \
             -o ServerAliveInterval=30 \
