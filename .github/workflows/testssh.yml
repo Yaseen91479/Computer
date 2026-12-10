@@ -1,0 +1,43 @@
+name: TEST - testssh
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pinggy-tcp-check:
+    name: TEST SSH tunnel
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Prepare a harmless TCP echo endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y socat openssh-client
+          socat TCP4-LISTEN:8765,bind=127.0.0.1,reuseaddr,fork EXEC:/bin/cat &
+          echo "$!" > "$RUNNER_TEMP/echo-server.pid"
+
+      - name: Open the temporary Pinggy TCP tunnel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            if [[ -f "$RUNNER_TEMP/echo-server.pid" ]]; then
+              kill "$(cat "$RUNNER_TEMP/echo-server.pid")" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+
+          echo "TEST only: this forwards TCP to a local echo service on 127.0.0.1:8765."
+          echo "It does not provide SSH shell access, a VPN, or general internet forwarding."
+          ssh -T -p 443 \
+            -o StrictHostKeyChecking=accept-new \
+            -o ServerAliveInterval=30 \
+            -o ExitOnForwardFailure=yes \
+            -R0:localhost:8765 \
+            tcp@free.pinggy.io
